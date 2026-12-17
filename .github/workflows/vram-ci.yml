@@ -1,0 +1,102 @@
+name: VRAM Fixes CI & Build
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  test-and-build:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            launcher -> launcher/target
+
+      - name: Verify Rust toolchain
+        run: |
+          rustc --version
+          cargo --version
+
+      - name: Run targeted VRAM and binary unit tests
+        run: |
+          $suites = @(
+            @("-p", "larp-gpu", "--lib", "cardmem"),
+            @("-p", "larp-gpu", "--lib", "sparse"),
+            @("-p", "larp-gpu", "--lib", "heaps"),
+            @("-p", "larp-gpu", "--lib", "texheap::compaction_tests"),
+            @("-p", "larp-gpu", "--lib", "pager"),
+            @("-p", "larp", "--bin", "larp")
+          )
+          foreach ($args in $suites) {
+            Write-Host "Running: cargo test $($args -join ' ')"
+            cargo test @args
+            if ($LASTEXITCODE -ne 0) {
+              throw "Unit tests failed for: cargo test $($args -join ' ')"
+            }
+          }
+
+      - name: Build release larp.exe (x86-64-v3)
+        run: |
+          $env:RUSTFLAGS = "-C target-cpu=x86-64-v3"
+          cargo build --locked --release -p larp --bin larp
+          if ($LASTEXITCODE -ne 0) { throw "larp.exe build failed" }
+          .\target\release\larp.exe --help
+          if ($LASTEXITCODE -ne 0) { throw "larp.exe --help exited non-zero" }
+
+      - name: Pin larp.exe SHA-256 and build larp-launcher.exe
+        run: |
+          $v3Hash = (Get-FileHash -Algorithm SHA256 target\release\larp.exe).Hash.ToLowerInvariant()
+          Write-Host "Built larp.exe SHA256: $v3Hash"
+          $legacyPath = "launcher\crates\larp-settings\src\legacy.rs"
+          $content = [System.IO.File]::ReadAllText((Resolve-Path $legacyPath))
+          $updated = [regex]::Replace(
+            $content,
+            'pub const V06_V3: &str = "[0-9a-f]{64}";',
+            "pub const V06_V3: &str = `"$v3Hash`";"
+          )
+          if ($updated -eq $content) { throw "Failed to update V06_V3 in legacy.rs" }
+          [System.IO.File]::WriteAllText((Resolve-Path $legacyPath), $updated)
+
+          Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
+          Set-Location launcher
+          cargo test --locked --release
+          if ($LASTEXITCODE -ne 0) { throw "launcher tests failed" }
+          cargo build --locked --release -p larp-launcher
+          if ($LASTEXITCODE -ne 0) { throw "larp-launcher.exe build failed" }
+
+      - name: Stage binaries and checksums
+        run: |
+          New-Item -ItemType Directory -Force -Path dist\bin | Out-Null
+          Copy-Item target\release\larp.exe dist\bin\larp.exe -Force
+          Copy-Item launcher\target\release\larp-launcher.exe dist\larp-launcher.exe -Force
+          $h1 = (Get-FileHash -Algorithm SHA256 dist\bin\larp.exe).Hash.ToLowerInvariant()
+          $h2 = (Get-FileHash -Algorithm SHA256 dist\larp-launcher.exe).Hash.ToLowerInvariant()
+          $sums = @(
+            "$h1  bin/larp.exe",
+            "$h2  larp-launcher.exe"
+          ) -join "`n"
+          [System.IO.File]::WriteAllText((Join-Path (Get-Location) "dist\SHA256SUMS.txt"), "$sums`n")
+          Get-Content dist\SHA256SUMS.txt
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: larp-v0.6.3-vram-x86-64-v3
+          path: dist/
+          retention-days: 30
