@@ -126,11 +126,10 @@ fn card_heap_size(kind: Kind, dedicated: u64) -> u64 {
         return HEAP;
     }
     match kind {
-        Kind::Card if dedicated < TINY_CARD => 32 << 20,
-        Kind::Card => 64 << 20,
+        Kind::Card => 32 << 20,
         Kind::CardTiles => 16 << 20,
         Kind::CardSlabs | Kind::CardRtTiles if dedicated < TINY_CARD => 2 << 20,
-        Kind::CardSlabs | Kind::CardRtTiles => 8 << 20,
+        Kind::CardSlabs | Kind::CardRtTiles => 4 << 20,
         _ => unreachable!("PC heaps handled above"),
     }
 }
@@ -926,7 +925,7 @@ mod tests {
                     assert_eq!(heap_size(kind, vram), bytes);
                 }
             }
-            assert_eq!(heap_size(Kind::Card, 8 << 30), 64 << 20);
+            assert_eq!(heap_size(Kind::Card, 8 << 30), 32 << 20);
             assert_eq!(heap_size(Kind::Card, 24 << 30), 128 << 20);
             return;
         }
@@ -1176,15 +1175,19 @@ mod lifetime_heap_tests {
         let tiny = 6 << 30;
         let small = 8 << 30;
         for (kind, tiny_mib, small_mib) in [
-            (Kind::Card, 32, 64), (Kind::CardSlabs, 2, 8),
-            (Kind::CardTiles, 16, 16), (Kind::CardRtTiles, 2, 8),
+            (Kind::Card, 32, 32), (Kind::CardSlabs, 2, 4),
+            (Kind::CardTiles, 16, 16), (Kind::CardRtTiles, 2, 4),
         ] {
             assert_eq!(kind.resolved(tiny), kind);
+            assert_eq!(kind.resolved(small), kind);
             assert_eq!(card_heap_size(kind, tiny), tiny_mib << 20);
             assert_eq!(card_heap_size(kind, small), small_mib << 20);
-            let cap = if kind == Kind::CardSlabs { tiny_mib << 20 } else { tiny_mib << 19 };
-            assert_eq!(piece_len(kind, cap, card_heap_size(kind, tiny)), Some(cap));
-            assert_eq!(piece_len(kind, cap + 1, card_heap_size(kind, tiny)), None);
+            let tiny_cap = if kind == Kind::CardSlabs { tiny_mib << 20 } else { tiny_mib << 19 };
+            assert_eq!(piece_len(kind, tiny_cap, card_heap_size(kind, tiny)), Some(tiny_cap));
+            assert_eq!(piece_len(kind, tiny_cap + 1, card_heap_size(kind, tiny)), None);
+            let small_cap = if kind == Kind::CardSlabs { small_mib << 20 } else { small_mib << 19 };
+            assert_eq!(piece_len(kind, small_cap, card_heap_size(kind, small)), Some(small_cap));
+            assert_eq!(piece_len(kind, small_cap + 1, card_heap_size(kind, small)), None);
         }
     }
 

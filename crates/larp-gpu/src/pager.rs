@@ -1471,8 +1471,24 @@ impl RefusalKind {
 /// (e.g. probing candidate LOD/mip sizes) return
 /// immediately with zero wait.
 const REFUSAL_SPIN_THRESHOLD: u32 = 16;
+const REFUSAL_YIELD_THRESHOLD: u32 = 64;
 /// Upper bound on a single refusal park if no matching [`free_map`] arrives sooner.
 const REFUSAL_BACKOFF: Duration = Duration::from_millis(1);
+
+#[derive(Debug, PartialEq, Eq)]
+enum RefusalBackoff {
+    Spin,
+    Yield,
+    Sleep(Duration),
+}
+
+fn refusal_backoff(streak: u32) -> RefusalBackoff {
+    match streak {
+        ..=REFUSAL_SPIN_THRESHOLD => RefusalBackoff::Spin,
+        ..=REFUSAL_YIELD_THRESHOLD => RefusalBackoff::Yield,
+        _ => RefusalBackoff::Sleep(REFUSAL_BACKOFF),
+    }
+}
 
 fn notify_freed(freed_budget: bool, freed_slots: FreedSlots) {
     if freed_budget {
@@ -1508,12 +1524,16 @@ fn reset_refusal_spin() {
     REFUSAL_SPIN.set(0);
 }
 
-fn note_refusal_streak() -> bool {
+fn next_refusal_streak() -> u32 {
     REFUSAL_SPIN.with(|spin| {
         let streak = spin.get().saturating_add(1);
         spin.set(streak);
-        streak > REFUSAL_SPIN_THRESHOLD
+        streak
     })
+}
+
+fn note_refusal_streak() -> bool {
+    next_refusal_streak() > REFUSAL_SPIN_THRESHOLD
 }
 
 fn parse_refusal_park(raw: Option<&str>) -> bool {
@@ -1534,13 +1554,18 @@ fn backoff_refusal(kind: RefusalKind, epoch: u64, timeout: Duration, on_wait: im
 }
 
 /// Default refusal backoff: past the burst threshold, yield the core via
-/// `std::thread::yield_now()` instead of parking (which rounds up to the OS
-/// timer tick on Windows), unless `LARP_REFUSAL_PARK=1` opts into Condvar parking.
+/// `std::thread::yield_now()` up to [`REFUSAL_YIELD_THRESHOLD`], then sleep
+/// [`REFUSAL_BACKOFF`] on sustained streaming pressure, unless
+/// `LARP_REFUSAL_PARK=1` opts into Condvar parking.
 fn backoff_refusal_in_game(kind: RefusalKind, epoch: u64) {
     if refusal_park() {
         let _ = backoff_refusal(kind, epoch, REFUSAL_BACKOFF, || {});
-    } else if note_refusal_streak() {
-        std::thread::yield_now();
+    } else {
+        match refusal_backoff(next_refusal_streak()) {
+            RefusalBackoff::Spin => {}
+            RefusalBackoff::Yield => std::thread::yield_now(),
+            RefusalBackoff::Sleep(delay) => std::thread::sleep(delay),
+        }
     }
 }
 
@@ -2205,6 +2230,18 @@ mod tests {
             assert_eq!(past, i >= REFUSAL_SPIN_THRESHOLD);
         }
         reset_refusal_spin();
+    }
+
+    #[test]
+    fn sustained_refusal_sleep_is_bounded() {
+        assert_eq!(refusal_backoff(1), RefusalBackoff::Spin);
+        assert_eq!(refusal_backoff(REFUSAL_SPIN_THRESHOLD), RefusalBackoff::Spin);
+        for count in [REFUSAL_SPIN_THRESHOLD + 1, REFUSAL_YIELD_THRESHOLD] {
+            assert_eq!(refusal_backoff(count), RefusalBackoff::Yield);
+        }
+        for count in [REFUSAL_YIELD_THRESHOLD + 1, 100_000, u32::MAX] {
+            assert_eq!(refusal_backoff(count), RefusalBackoff::Sleep(REFUSAL_BACKOFF));
+        }
     }
 
     fn refused(budget: u64, budget_bytes: u64, room: u64, room_bytes: u64) -> Refused {

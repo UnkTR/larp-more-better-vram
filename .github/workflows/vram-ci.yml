@@ -18,6 +18,9 @@ jobs:
       run:
         shell: pwsh
     steps:
+      - name: Preserve LF line endings on Windows checkout
+        run: git config --global core.autocrlf false
+
       - name: Checkout repository
         uses: actions/checkout@v4
 
@@ -74,6 +77,9 @@ jobs:
           [System.IO.File]::WriteAllText((Resolve-Path $legacyPath), $updated)
 
           Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
+          $tmpDir = (New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\launcher-tmp").FullName
+          $env:TEMP = $tmpDir
+          $env:TMP = $tmpDir
           Set-Location launcher
           cargo test --locked --release
           if ($LASTEXITCODE -ne 0) { throw "launcher tests failed" }
