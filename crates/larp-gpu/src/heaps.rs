@@ -925,7 +925,7 @@ mod tests {
                     assert_eq!(heap_size(kind, vram), bytes);
                 }
             }
-            assert_eq!(heap_size(Kind::Card, 8 << 30), 64 << 20);
+            assert_eq!(heap_size(Kind::Card, 8 << 30), 32 << 20);
             assert_eq!(heap_size(Kind::Card, 24 << 30), 128 << 20);
             return;
         }
