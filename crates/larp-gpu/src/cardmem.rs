@@ -210,6 +210,15 @@ pub(crate) fn room() -> (u64, Option<u64>) {
     read_room(&ROOM_LOOK)
 }
 
+/// Whether the card's reported use exceeded its budget at the last look.
+/// Lock-free so `crate::sparse` (under submission locks) and `crate::texheap`
+/// can read it without locking `LOOK` or triggering `trim_empty_heaps`.
+static OVER_BUDGET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn over_budget() -> bool {
+    OVER_BUDGET.load(std::sync::atomic::Ordering::Acquire)
+}
+
 #[cfg(test)]
 pub(crate) fn set_room(room: Option<u64>) {
     publish_room(&ROOM_LOOK, room);
@@ -236,6 +245,10 @@ fn look() -> (std::sync::MutexGuard<'static, Look>, Option<Option<Figures>>) {
     });
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     publish_room(&ROOM_LOOK, l.figures.map(|f| f.target().saturating_sub(f.used)));
+    OVER_BUDGET.store(
+        l.figures.is_some_and(|f| f.used > f.budget),
+        std::sync::atomic::Ordering::Release,
+    );
     l.placed = 0;
     (l.frame, l.at) = (frame, Some(Instant::now()));
     add(LOOKS, 1);
@@ -1016,6 +1029,21 @@ mod sim_vram_tests {
     fn sim_vram_set_uses_exact_mib_in_bytes() {
         isolated_gpu_test(concat!(module_path!(), "::sim_vram_set_uses_exact_mib_in_bytes"), Some("6144"), || {
             assert_eq!(simulated_dedicated_vram(96 << 30), 6144 << 20);
+        });
+    }
+
+    #[test]
+    fn over_budget_flag_tracks_last_look() {
+        isolated_gpu_test(concat!(module_path!(), "::over_budget_flag_tracks_last_look"), None, || {
+            card_for_test(Some([8 << 30, 7 << 30, (7 << 30) + (64 << 20)]));
+            crate::frame::begin_next();
+            assert!(figures().is_some());
+            assert!(over_budget());
+            card_for_test(Some([8 << 30, 7 << 30, 7 << 30]));
+            crate::frame::begin_next();
+            assert!(figures().is_some());
+            assert!(!over_budget());
+            card_for_test(None);
         });
     }
 }

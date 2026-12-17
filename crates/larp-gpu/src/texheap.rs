@@ -426,7 +426,14 @@ pub(crate) fn relocate(host: &crate::host::Host, old: &ID3D12Resource) -> Option
 static COMPACT_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub(crate) fn compaction_hysteresis(heaps: u64, taken: u64, block: u64, over_target: bool) -> bool {
-    let next = compaction_step(COMPACT_ACTIVE.load(Ordering::Relaxed), heaps, taken, block, over_target);
+    let next = compaction_step_with(
+        COMPACT_ACTIVE.load(Ordering::Relaxed),
+        heaps,
+        taken,
+        block,
+        over_target,
+        crate::cardmem::over_budget,
+    );
     COMPACT_ACTIVE.store(next, Ordering::Relaxed);
     next
 }
@@ -435,15 +442,31 @@ pub(crate) fn compaction_cool_down() {
     COMPACT_ACTIVE.store(false, Ordering::Relaxed);
 }
 
+#[cfg(test)]
 fn compaction_step(active: bool, heaps: u64, taken: u64, block: u64, over_target: bool) -> bool {
+    compaction_step_with(active, heaps, taken, block, over_target, || false)
+}
+
+fn compaction_step_with(
+    active: bool,
+    heaps: u64,
+    taken: u64,
+    block: u64,
+    over_target: bool,
+    over_budget: impl FnOnce() -> bool,
+) -> bool {
     if block == 0 || heaps == 0 {
         return false;
     }
     let free = heaps.saturating_sub(taken);
     if active {
         free >= block * COMPACT_STOP_BLOCKS && (over_target || free * 8 >= heaps)
+    } else if free >= block * COMPACT_SLACK_BLOCKS {
+        over_target || free * 5 >= heaps
+    } else if free >= block * COMPACT_STOP_BLOCKS && over_target {
+        over_budget()
     } else {
-        free >= block * COMPACT_SLACK_BLOCKS && (over_target || free * 5 >= heaps)
+        false
     }
 }
 
@@ -493,6 +516,21 @@ mod compaction_tests {
         assert!(!compaction_hysteresis(17 * B, 15 * B, B, false));
         assert!(!compaction_hysteresis(16 * B, 14 * B, B, false));
         compaction_cool_down();
+    }
+
+    #[test]
+    fn two_blocks_of_slack_trigger_compaction_only_past_budget() {
+        let step = |free, over_target, over_budget| {
+            compaction_step_with(false, 40 * B, 40 * B - free, B, over_target, || over_budget)
+        };
+        assert!(!step(2 * B - 1, true, true));
+        assert!(step(2 * B, true, true));
+        assert!(!step(2 * B, true, false));
+        assert!(!step(3 * B - 1, true, false));
+        assert!(step(3 * B, true, false));
+        assert!(!compaction_step_with(false, 40 * B, 38 * B, B, false, || unreachable!()));
+        assert!(!compaction_step_with(false, 8 * B, 6 * B, B, false, || unreachable!()));
+        assert!(compaction_step_with(false, 12 * B, 9 * B, B, false, || unreachable!()));
     }
 
     #[test]
